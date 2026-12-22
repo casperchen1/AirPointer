@@ -34,12 +34,15 @@ class Snapshot:
 class Worker:
     """Owns the source and engine. Everything public may be called from the UI thread."""
 
+    GLIDE_INTERVAL = 0.008     # move the cursor about 125 times a second, between camera frames
+    MAX_GLIDE = 0.05           # at very low frame rates, a small step beats a long delay
+
     def __init__(self, open_source, mouse, cfg: Config, calibration: Calibration | None, screen_aspect: float):
         self._open_source, self.mouse = open_source, mouse
         self._lock = threading.Lock()
         self._engine = Engine(cfg, calibration, screen_aspect)
         self._active = False
-        self._stop = threading.Event()
+        self._stop, self._done = threading.Event(), threading.Event()
         self.latest: Snapshot | None = None
         self.error: str | None = None
         self._thread = threading.Thread(target=self._run, name="airpointer", daemon=True)
@@ -78,17 +81,30 @@ class Worker:
         self._engine.release()
         self.mouse.release()
 
+    def _glide(self) -> None:
+        try:
+            while not self._done.is_set():
+                with self._lock:
+                    if self._active:
+                        self.mouse.glide()
+                time.sleep(self.GLIDE_INTERVAL)
+        except Exception:
+            log.exception("cursor movement stopped")
+            self.error = "unexpected"
+            self._stop.set()
+
     def _run(self) -> None:
         source = None
         try:
             source = self._open_source()
+            threading.Thread(target=self._glide, name="airpointer-glide", daemon=True).start()
             number, fps, last = 0, 0.0, time.perf_counter()
             while not self._stop.is_set():
                 image, hands, t = source.read()
                 with self._lock:
                     frame = self._engine.process(hands, t)
                     if self._active:
-                        self.mouse.apply(frame)
+                        self.mouse.apply(frame, over=min(1 / fps, self.MAX_GLIDE) if fps else 0.0)
                     active = self._active
                 now = time.perf_counter()
                 rate = 1 / max(now - last, 1e-6)
@@ -100,6 +116,7 @@ class Worker:
             log.exception("tracking stopped")
             self.error = "unexpected"
         finally:
+            self._done.set()
             # Whatever went wrong, never leave the user with a stuck mouse button.
             with self._lock:
                 self._active = False

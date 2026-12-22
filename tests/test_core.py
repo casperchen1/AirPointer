@@ -40,6 +40,7 @@ class Rig:
     def __init__(self, **cfg):
         self.engine, self.t = Engine(Config(**cfg), calibration()), 0.0
         self.events, self.frame = [], None
+        self.raw, self.path = [], []
 
     def run(self, seconds, pose="open", at=(.5, .5), wrist=(.4, .7), main=True):
         for i in range(round(seconds / DT)):
@@ -48,6 +49,8 @@ class Rig:
             hands = ([pointing_at(*at)] if main else []) + ([make_hand(pose, w, side="Left")] if pose else [])
             self.frame = self.engine.process(hands, self.t)
             self.events += [(e.kind, e.amount) for e in self.frame.events]
+            self.raw += self.frame.events
+            self.path.append(self.frame.cursor)
         return self
 
 
@@ -120,6 +123,16 @@ def test_filter_calms_jitter_and_follows_fast_motion():
     assert 29 * .05 - y[0] < .09              # under two frames behind
 
 
+def test_noise_does_not_loosen_the_filter():
+    """One camera pixel of noise at 480p, magnified 17 times by a small calibration area."""
+    noisy = .5 + np.random.default_rng(0).normal(0, 17 / 1080, (1000, 2))
+    def wobble(f):
+        return np.array([f(p, i * DT) for i, p in enumerate(noisy)])[100:].std() * 1080
+    steps = [wobble(CursorSmoother(s, .004)) for s in (0, .5, 1)]
+    assert steps[0] > steps[1] > steps[2]
+    assert steps[1] < wobble(OneEuroFilter(4 * .1 ** .5, 4)) * .75      # the previous default
+
+
 def test_dead_zone_trails_without_jumping():
     d = DeadZone(.01)
     d([0, 0])
@@ -138,8 +151,9 @@ def test_classification(pose, expected, side, size):
 
 
 def test_click():
-    r = Rig().run(.5).run(.2, "left").run(.5)
-    assert r.events == [("down", 1), ("up", 0)]
+    r = Rig().run(.5).run(.2, "left")
+    assert r.events == []                     # sent whole when the pinch ends, so it cannot drag
+    assert r.run(.5).events == [("click", 1)]
 
 
 def test_one_frame_glitch_is_ignored():
@@ -147,23 +161,37 @@ def test_one_frame_glitch_is_ignored():
 
 
 def test_double_click_lands_on_the_same_spot():
-    r = Rig().run(.5).run(.2, "left", at=(.5, .5))
-    first = r.frame.cursor
-    r.run(.15, at=(.51, .5)).run(.2, "left", at=(.515, .5))
-    assert r.frame.cursor == pytest.approx(first, abs=1e-6)
-    assert [e for e in r.events if e[0] == "down"] == [("down", 1), ("down", 2)]
+    r = Rig().run(.5).run(.2, "left").run(.15, at=(.51, .5)).run(.2, "left", at=(.515, .5)).run(.3)
+    assert r.events == [("click", 1), ("click", 2)]
+    assert r.raw[0].at == r.raw[1].at
 
 
 def test_slow_pinches_are_two_single_clicks():
     r = Rig().run(.5).run(.2, "left").run(1).run(.2, "left").run(.3)
-    assert [e for e in r.events if e[0] == "down"] == [("down", 1)] * 2
+    assert r.events == [("click", 1)] * 2
 
 
-def test_cursor_freezes_for_a_click_then_drags():
-    r = Rig().run(.8, at=(.3, .3)).run(.2, "left", at=(.5, .5))
-    assert r.frame.cursor == pytest.approx((.3, .3), abs=.05) and not r.frame.dragging
-    r.run(1, "left", at=(.7, .7))
+@pytest.mark.parametrize("pose", ["left", "right", "scroll"])
+def test_helper_gestures_do_not_disturb_the_cursor(pose):
+    """The path must be identical to the one the same hand draws with no gesture at all."""
+    def sweep(helper):
+        r = Rig().run(.5, at=(.2, .5))
+        for i in range(60):
+            r.run(DT, helper if 15 <= i < 45 else "open", at=(.2 + .01 * i, .5))
+        return np.array(r.path)
+    assert np.array_equal(sweep(pose), sweep("open"))
+
+
+def test_click_lands_where_the_user_aimed():
+    r = Rig().run(.8, at=(.3, .3)).run(.2, "left", at=(.5, .5)).run(.3, at=(.5, .5))
+    assert r.events == [("click", 1)] and r.raw[0].at == pytest.approx((.3, .3), abs=.05)
+    assert r.frame.cursor == pytest.approx((.5, .5), abs=.03)
+
+
+def test_long_pinch_drags_from_where_it_began():
+    r = Rig().run(.8, at=(.3, .3)).run(1, "left", at=(.7, .7))
     assert r.frame.dragging and r.frame.cursor == pytest.approx((.7, .7), abs=.03)
+    assert r.raw[0].at == pytest.approx((.3, .3), abs=.05)
     assert r.run(.3).events == [("down", 1), ("up", 0)]
 
 
@@ -177,11 +205,10 @@ def test_right_click_fires_once():
     assert Rig().run(.5).run(1, "right").run(.3).events == [("right", 0)]
 
 
-def test_scroll_direction_and_freeze():
+def test_scroll_direction():
     up = lambda t: (.4, .7 - .2 * t)
     r = Rig().run(.5).run(1, "scroll", at=(.8, .8), wrist=up)
     assert sum(a for k, a in r.events if k == "scroll") > 5
-    assert r.frame.cursor == pytest.approx((.5, .5), abs=.02)
     r = Rig(natural_scroll=True).run(.5).run(1, "scroll", wrist=up)
     assert sum(a for k, a in r.events if k == "scroll") < -5
 
@@ -207,6 +234,12 @@ def test_fist_toggle_blocks_clicks_while_locked():
 def test_release_lets_go_of_the_button():
     r = Rig().run(.5).run(.6, "left")
     assert [e.kind for e in r.engine.release()] == ["up"] and r.engine.release() == []
+
+
+def test_sensitivity_scales_travel_about_the_centre_and_still_reaches_the_edge():
+    assert Rig(sensitivity=.5).run(1, at=(.9, .3)).frame.cursor == pytest.approx((.7, .4), abs=.02)
+    assert Rig(sensitivity=.5).run(1, at=(.5, .5)).frame.cursor == pytest.approx((.5, .5), abs=.02)
+    assert Rig(sensitivity=.5).run(2, at=(1.6, .5)).frame.cursor[0] == pytest.approx(1, abs=.01)
 
 
 def test_low_confidence_holds_the_cursor():

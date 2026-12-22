@@ -15,9 +15,10 @@ from .hands import Hand, RoleAssigner
 
 @dataclass
 class Event:
-    kind: str                  # down, up, right, scroll, hotkey
-    amount: int = 0            # down: click count; scroll: notches, positive is up
+    kind: str                  # click, down, up, right, scroll, hotkey
+    amount: int = 0            # click, down: click count; scroll: notches, positive is up
     keys: str = ""
+    at: tuple[float, float] | None = None      # where to press, if not at the cursor
 
 
 @dataclass
@@ -54,7 +55,7 @@ class Engine:
         self._button = False
         self._gesture = g.NONE
         self._history: deque = deque(maxlen=30)    # (t, position)
-        self._frozen: np.ndarray | None = None
+        self._pending = 0                          # click count of a pinch not yet sent, or 0
         self._pinch_start = self._last_click = self._last_main = -1e9
         self._last_click_pos: np.ndarray | None = None
         self._scroll_y, self._scroll_rest = None, 0.0
@@ -85,12 +86,12 @@ class Engine:
                 self._scroll(helper, out)
 
         holding = self._gesture == g.LEFT and t - self._pinch_start >= self.cfg.hold_time
-        if holding:
-            self._frozen = None
-        shown = self._frozen if self._frozen is not None else position
-        if shown is not None and not self.locked:
-            x, y = np.clip(shown / self._scale, 0, 1)
-            out.cursor = (float(x), float(y))
+        if holding and self._pending:
+            out.events.append(Event("down", amount=self._pending, at=self._normalised(self._last_click_pos)))
+            self._pending, self._button = 0, True
+        # The cursor always follows the hand; only the lock holds it.
+        if not self.locked:
+            out.cursor = self._normalised(position)
         out.gesture, out.dragging, out.locked = self._gesture, holding, self.locked
         return out
 
@@ -104,10 +105,18 @@ class Engine:
             self._history.clear()
         self._last_main = t
         # Clamp before filtering, so overshooting an edge does not have to be unwound.
-        target = np.clip(self.calibration.map(main.pointer(self.cfg.ray_gain)), 0, 1)
+        # Sensitivity scales about the screen centre, so it scales the detection noise too.
+        aimed = self.calibration.map(main.pointer(self.cfg.ray_gain))
+        target = np.clip(0.5 + (aimed - 0.5) * self.cfg.sensitivity, 0, 1)
         position = self.smoother(target * self._scale, t)
         self._history.append((t, position))
         return position
+
+    def _normalised(self, position: np.ndarray | None) -> tuple[float, float] | None:
+        if position is None:
+            return None
+        x, y = np.clip(position / self._scale, 0, 1)
+        return float(x), float(y)
 
     def _anchor(self, t: float) -> np.ndarray | None:
         """Where the cursor was when the fingers began to close, before the pinch disturbed it."""
@@ -129,18 +138,17 @@ class Engine:
                     and np.linalg.norm(anchor - self._last_click_pos) < self.SAME_SPOT)
             if near and t - self._last_click < self.cfg.double_click_time:
                 anchor, count = self._last_click_pos, 2
-            self._frozen, self._pinch_start = anchor, t
+            # Nothing is sent yet. The hand keeps moving the cursor during the pinch, and with
+            # the button down that movement would turn the click into a drag. So a short pinch
+            # becomes one complete click when it ends, and a long one presses at hold_time.
+            self._pending, self._pinch_start = count, t
             # A third quick pinch starts over instead of counting as another double click.
             self._last_click = t if count == 1 else -1e9
             self._last_click_pos = anchor
-            self._button = True
-            out.events.append(Event("down", amount=count))
         elif gesture == g.RIGHT:
-            self._frozen = self._anchor(t)
-            out.events.append(Event("right"))
+            out.events.append(Event("right", at=self._normalised(self._anchor(t))))
         elif gesture == g.SCROLL:
             self._scroll_y, self._scroll_rest = None, 0.0
-            self._frozen = self._anchor(t)          # keep scrolling the same pane
         elif gesture.startswith(g.CUSTOM):
             name = gesture[len(g.CUSTOM):]
             keys = next((c["keys"] for c in self.cfg.custom_gestures if c["name"] == name), "")
@@ -151,10 +159,12 @@ class Engine:
         if gesture == g.FIST and not self.cfg.fist_toggles:
             self.locked = False
             self.smoother.reset()
+        if self._pending:
+            out.events.append(Event("click", amount=self._pending, at=self._normalised(self._last_click_pos)))
+            self._pending = 0
         if self._button:
             self._button = False
             out.events.append(Event("up"))
-        self._frozen = None
 
     def _scroll(self, helper: Hand, out: Frame) -> None:
         if self.locked:

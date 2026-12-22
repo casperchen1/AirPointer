@@ -29,7 +29,7 @@ Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/hand_landmarke
 | 選項 | 用途 |
 |---|---|
 | `--demo` | 用模擬的雙手展示，不開攝影機，也不控制滑鼠 |
-| `--dry-run` | 使用攝影機，但不控制滑鼠。第一次試用建議先加這個 |
+| `--dry-flower` | 使用攝影機，但不控制滑鼠。第一次試用建議先加這個 |
 | `--data-dir 資料夾` | 設定、校正與實驗結果的位置，預設是 `data` |
 
 macOS 需要在「系統設定 → 隱私權與安全性」允許攝影機與輔助使用。

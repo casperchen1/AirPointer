@@ -48,12 +48,15 @@ class SystemMouse:
         self._placed: tuple[int, int] | None = None
         self._yield_until = 0.0
         self._down, self._last_down = False, 0.0
+        self._shown: tuple[float, float] | None = None      # normalised, where the cursor is now
+        self._glide: tuple | None = None                    # (from, to, start time, duration)
 
     @property
     def yielding(self) -> bool:
         return time.monotonic() < self._yield_until
 
-    def apply(self, frame: Frame) -> None:
+    def apply(self, frame: Frame, over: float = 0.0) -> None:
+        """Send one frame. With `over`, the move is spread across that many seconds by glide()."""
         # Releases come first: moving before letting go would turn every click into a tiny drag.
         for event in frame.events:
             if event.kind == "up":
@@ -63,21 +66,50 @@ class SystemMouse:
             self.release()
         if self.yielding:
             self._placed = self._mouse.position        # keep watching, so continued use extends it
+            self._shown = self._glide = None
             return
         if frame.cursor is not None:
-            left, top, width, height = self.rect
-            self._mouse.position = (left + round(frame.cursor[0] * (width - 1)),
-                                    top + round(frame.cursor[1] * (height - 1)))
-            self._placed = self._mouse.position        # read back: the OS may round or clamp
+            if over > 0 and self._shown is not None:
+                self._glide = (self._shown, frame.cursor, time.perf_counter(), over)
+            else:
+                self._shown, self._glide = frame.cursor, None
+                self._move(self._shown)
         for event in frame.events:
+            # Press where the user was aiming, then return to the hand at once: the detour is
+            # over before the next screen refresh, so the cursor never appears to stop.
+            self._move(event.at)
             if event.kind == "down":
                 self._press(event.amount)
+            elif event.kind == "click":
+                self._press(event.amount)
+                self.release()
             elif event.kind == "right":
                 self._mouse.click(self._button.right)
             elif event.kind == "scroll":
                 self._mouse.scroll(0, event.amount)
             elif event.kind == "hotkey":
                 self._hotkey(event.keys)
+            if event.at is not None:
+                self._move(self._shown)
+
+    def glide(self) -> None:
+        """Move a little further towards the latest position. Called far more often than apply(),
+        because a cursor that only moves once per camera frame visibly steps."""
+        if self._glide is None or (self.yield_to_mouse and self._moved_by_user()):
+            return                                     # apply() handles the user taking over
+        start, end, began, over = self._glide
+        part = min(1.0, (time.perf_counter() - began) / over)
+        self._shown = (start[0] + (end[0] - start[0]) * part, start[1] + (end[1] - start[1]) * part)
+        if part >= 1.0:
+            self._glide = None
+        self._move(self._shown)
+
+    def _move(self, to: tuple[float, float] | None) -> None:
+        if to is None:
+            return
+        left, top, width, height = self.rect
+        self._mouse.position = (left + round(to[0] * (width - 1)), top + round(to[1] * (height - 1)))
+        self._placed = self._mouse.position            # read back: the OS may round or clamp
 
     def _moved_by_user(self) -> bool:
         if self._placed is None:
@@ -115,6 +147,7 @@ class SystemMouse:
     def forget_position(self) -> None:
         """Call when control starts, so earlier mouse movement does not count as an override."""
         self._placed, self._yield_until = None, 0.0
+        self._shown = self._glide = None
 
 
 class NullMouse:
@@ -125,7 +158,10 @@ class NullMouse:
     def __init__(self, *_):
         self.log: list = []
 
-    def apply(self, frame: Frame) -> None:
+    def glide(self) -> None:
+        pass
+
+    def apply(self, frame: Frame, over: float = 0.0) -> None:
         self.log += [(e.kind, e.amount or e.keys) for e in frame.events]
 
     def release(self) -> None:

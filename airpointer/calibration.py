@@ -1,4 +1,4 @@
-"""Five-point calibration: camera coordinates -> screen coordinates through a homography.
+"""Nine-point calibration: camera coordinates -> screen coordinates through a homography.
 
 Camera points use the units of hands.Hand.xy. Screen points are normalised to 0..1, so
 a calibration does not depend on resolution or display scaling.
@@ -13,7 +13,12 @@ import cv2
 import numpy as np
 
 INSET = 0.08
-TARGETS = [(INSET, INSET), (1 - INSET, INSET), (1 - INSET, 1 - INSET), (INSET, 1 - INSET), (0.5, 0.5)]
+# Corners first (fit() checks their shape), then the centre, then the middle of each edge.
+# A homography has 8 unknowns: five points barely pin it down, so any error at one corner
+# bends the whole mapping. Nine points let least squares average the hand's jitter out and
+# keep the edges, where most of the screen is, accurate.
+TARGETS = [(INSET, INSET), (1 - INSET, INSET), (1 - INSET, 1 - INSET), (INSET, 1 - INSET), (0.5, 0.5),
+           (0.5, INSET), (1 - INSET, 0.5), (0.5, 1 - INSET), (INSET, 0.5)]
 CHECK_TARGETS = [(0.3, 0.35), (0.7, 0.35), (0.5, 0.75)]
 MAX_MEAN_ERROR = 0.08      # screen heights; above this we suggest recalibrating
 MIN_AREA = 0.004           # of the camera image; smaller means jitter would dominate
@@ -93,7 +98,11 @@ def mean_error(calibration: Calibration, camera_pts, screen_pts, aspect: float) 
 
 
 class DwellSampler:
-    """Decides when a fingertip has rested long enough, and averages it over that time."""
+    """Decides when a fingertip has rested long enough, and averages it over that time.
+
+    The average is a median: one frame where MediaPipe misplaces the fingertip would pull a
+    mean off target, but barely moves a median.
+    """
 
     def __init__(self, dwell: float = 1.0, settle: float = 0.6, radius: float = 0.02,
                  min_travel: float = 0.04):
@@ -122,13 +131,13 @@ class DwellSampler:
             self.progress = 0.0
             return None
         self._samples.append((t, uv))
-        centre = np.mean([p for _, p in self._samples], axis=0)
+        centre = np.median([p for _, p in self._samples], axis=0)
         if np.linalg.norm(uv - centre) > self.radius:
             self._samples = [(t, uv)]
         self.progress = min(1.0, (t - self._samples[0][0]) / self.dwell)
         if self.progress < 1.0:
             return None
-        self._previous = np.mean([p for _, p in self._samples], axis=0)
+        self._previous = np.median([p for _, p in self._samples], axis=0)
         result = self._previous
         self.next_target()
         return result

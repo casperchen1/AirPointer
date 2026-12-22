@@ -170,6 +170,38 @@ def test_mouse_moves_before_pressing_and_releases_before_moving(mouse):
     assert mouse._mouse.position == (1100, 500)
 
 
+def test_click_goes_to_the_aim_point_and_the_cursor_returns(mouse):
+    mouse.apply(Frame(cursor=(1, 1), events=[Event("click", amount=1, at=(.5, .5))]))
+    assert mouse._mouse.calls == [("press", (600, 250)), ("release", (600, 250))]
+    assert mouse._mouse.position == (1100, 500)
+    mouse.apply(Frame(cursor=(1, 1)))
+    assert not mouse.yielding                 # the detour is not mistaken for the real mouse
+
+
+def test_cursor_glides_between_camera_frames(mouse, monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr("airpointer.mouse.time.perf_counter", lambda: now[0])
+    mouse.apply(Frame(cursor=(0, 0)), over=.04)              # the first position is taken at once
+    mouse.apply(Frame(cursor=(1, 1)), over=.04)
+    xs = []
+    for _ in range(5):
+        mouse.glide()
+        xs.append(mouse._mouse.position[0])
+        now[0] += .01
+    assert xs == [100, 350, 600, 850, 1100]
+    # A click in mid-glide returns to where the cursor was, not to the end of the glide.
+    mouse.apply(Frame(cursor=(0, 0), events=[Event("click", amount=1, at=(.5, .5))]), over=.04)
+    assert mouse._mouse.position == (1100, 500)
+    # The user's own mouse is never fought.
+    mouse._mouse.position = (300, 300)
+    now[0] += .02
+    mouse.glide()
+    assert mouse._mouse.position == (300, 300)
+    mouse.apply(Frame(cursor=(0, 0)), over=.04)
+    mouse.glide()
+    assert mouse.yielding and mouse._mouse.position == (300, 300)
+
+
 def test_real_mouse_takes_over_and_drops_the_drag(mouse):
     mouse.apply(Frame(cursor=(.5, .5), events=[Event("down", amount=1)]))
     mouse._mouse.position = (300, 300)

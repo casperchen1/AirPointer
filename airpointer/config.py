@@ -15,6 +15,7 @@ class Config:
 
     # pointing (distances are fractions of the screen height)
     smoothing: float = 0.5            # 0 = most responsive, 1 = steadiest
+    sensitivity: float = 1.0          # cursor travel per hand travel; 1 = exactly as calibrated
     dead_zone: float = 0.004
     ray_gain: float = 0.0             # extend the fingertip along the finger; changing it needs recalibration
     min_confidence: float = 0.6

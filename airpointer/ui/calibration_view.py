@@ -12,7 +12,7 @@ from ..calibration import (CHECK_TARGETS, MAX_MEAN_ERROR, TARGETS, Calibration, 
 from .theme import INK, LINE, MUTED, ORANGE, PAPER, RED, draw_camera, font
 
 PROBLEMS = {
-    "bad_shape": "五個點的位置對不起來。請只移動食指，依序指向每個點，再試一次。",
+    "bad_shape": "校正點的位置對不起來。請只移動食指，依序指向每個點，再試一次。",
     "too_small": "手指移動的範圍太小，游標會抖得很厲害。請把動作放大一點，再試一次。",
 }
 

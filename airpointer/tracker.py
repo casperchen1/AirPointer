@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -58,36 +59,132 @@ class HandDetector:
 
 
 class CameraSource:
-    """Yields (mirrored frame, hands, timestamp). Frames stay in memory and are never saved."""
+    """Yields (mirrored frame, hands, timestamp). Frames stay in memory and are never saved.
+
+    A background thread keeps reading the camera, so grabbing the next frame overlaps with
+    detecting hands in this one. read() always takes the newest frame and drops older ones:
+    the cursor follows where the hand is now, not where it was a frame or two ago. The
+    timestamp is taken when the frame arrives, not after detection, so the filter sees the
+    true spacing between frames.
+
+    Frame rate matters more than resolution: the hand model looks at a 224 px crop anyway,
+    while every missing frame is lag and a coarser filter. Measured on a USB 2 laptop
+    webcam without MJPG: 720p ran at 7.7 FPS, 640x480 at 30 once exposure was capped.
+    """
+
+    WIDTH, HEIGHT = 1280, 720
+    FALLBACK = (640, 480)     # when the camera only sends uncompressed frames
+    FPS = 60                  # asked for first; many webcams only manage 30, which is fine
+    SLOW_FPS = 20             # below this after the first second, cap the exposure
+    SHORT_EXPOSURE = -5       # DirectShow units, 2^-5 s = 1/32 s: short enough for 30 FPS
+    FIRST_FRAME_TIMEOUT = 3.0
+    FRAME_TIMEOUT = 1.0
+    MAX_MISSES = 30
 
     def __init__(self, index: int):
-        backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
-        self._cap = cv2.VideoCapture(index, backend)
+        self._cap = self._open(index)
         try:
-            if not self._cap.isOpened():
-                raise SourceError("camera_open")
-            # MJPG: many USB 2 webcams cannot deliver 720p at 30 FPS uncompressed.
-            self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-            self._cap.set(cv2.CAP_PROP_FPS, 30)
-            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            self._configure()
             self._detector = HandDetector()
         except Exception:
             self._cap.release()
             raise
+        self._exposure_capped = False
+        self._cond = threading.Condition()
+        self._latest: tuple[int, np.ndarray, float] | None = None
+        self._taken, self._failed = 0, False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._grab, name="airpointer-camera", daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _open(index: int):
+        # DirectShow first. Media Foundation repeats the previous frame when the camera is
+        # slow, and a repeat with a fresh timestamp looks to the filter like a hand at rest.
+        backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF] if sys.platform == "win32" else [cv2.CAP_ANY]
+        for backend in backends:
+            cap = cv2.VideoCapture(index, backend)
+            if cap.isOpened():
+                return cap
+            cap.release()
+        raise SourceError("camera_open")
+
+    def _fourcc(self) -> str:
+        code = int(self._cap.get(cv2.CAP_PROP_FOURCC))
+        return "".join(chr((code >> 8 * i) & 0xFF) for i in range(4))
+
+    def _configure(self) -> None:
+        cap = self._cap
+        # MJPG: USB 2 cannot carry uncompressed 720p at more than about 10 FPS.
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.HEIGHT)
+        cap.set(cv2.CAP_PROP_FPS, self.FPS)
+        if self._fourcc() != "MJPG":
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.FALLBACK[0])
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.FALLBACK[1])
+        elif cap.get(cv2.CAP_PROP_FRAME_WIDTH) < self.WIDTH:
+            # The driver gave up resolution to reach 60 FPS; 30 FPS at 720p is better.
+            cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.WIDTH)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.HEIGHT)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if cap.getBackendName() == "DSHOW":
+            # Start from auto exposure: if a previous run was killed before close(), its
+            # short exposure is still stored in the driver and would never be undone.
+            cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
+
+    def _check_rate(self, number: int, t: float, since: list) -> None:
+        """In dim rooms auto exposure lengthens each frame until the camera manages only
+        8-10 FPS. Once, after a second of frames, cap the exposure if that happened."""
+        if since[0] is None:
+            if number == 5:                   # skip the first frames, often late
+                since[:] = [t, number]
+            return
+        if t - since[0] < 1.0:
+            return
+        rate = (number - since[1]) / (t - since[0])
+        since[:] = [float("inf"), 0]          # never check again
+        if rate < self.SLOW_FPS and self._cap.getBackendName() == "DSHOW":
+            self._cap.set(cv2.CAP_PROP_EXPOSURE, self.SHORT_EXPOSURE)
+            self._exposure_capped = True
+
+    def _grab(self) -> None:
+        number, misses, since = 0, 0, [None, 0]
+        while not self._stop.is_set():
+            ok, frame = self._cap.read()
+            t = time.perf_counter()
+            if not ok:
+                misses += 1                       # some drivers drop the first few frames
+                if misses > self.MAX_MISSES:
+                    with self._cond:
+                        self._failed = True
+                        self._cond.notify_all()
+                    return
+                time.sleep(0.01)
+                continue
+            misses, number = 0, number + 1
+            self._check_rate(number, t, since)
+            frame = cv2.flip(frame, 1)
+            with self._cond:
+                self._latest = (number, frame, t)
+                self._cond.notify_all()
 
     def read(self) -> tuple[np.ndarray, list[Hand], float]:
-        for _ in range(10):                       # some drivers drop the first few frames
-            ok, frame = self._cap.read()
-            if ok:
-                t = time.perf_counter()
-                frame = cv2.flip(frame, 1)
-                return frame, self._detector.detect(frame, t), t
-            time.sleep(0.03)
-        raise SourceError("camera_read")
+        timeout = self.FRAME_TIMEOUT if self._taken else self.FIRST_FRAME_TIMEOUT
+        with self._cond:
+            fresh = lambda: self._latest is not None and self._latest[0] != self._taken
+            if not self._cond.wait_for(lambda: fresh() or self._failed, timeout) or not fresh():
+                raise SourceError("camera_read")
+            self._taken, frame, t = self._latest
+        return frame, self._detector.detect(frame, t), t
 
     def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+        if self._exposure_capped:
+            # DirectShow keeps the setting in the driver: give other apps auto exposure back.
+            self._cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
         self._cap.release()
         self._detector.close()
 
